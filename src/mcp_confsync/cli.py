@@ -12,6 +12,8 @@ from .core import (
     EXAMPLE_SERVERS,
     TARGETS,
     ConfigError,
+    Target,
+    UnsupportedRemote,
     apply_plan,
     backup_file,
     doctor_target,
@@ -25,6 +27,8 @@ from .core import (
     target_path,
     validate_server,
 )
+
+TARGET_WIDTH = max(len(name) for name in TARGETS)
 
 
 def _selected_targets(names: list[str] | None):
@@ -124,24 +128,31 @@ def cmd_list(args: argparse.Namespace, home: Path, config: Path) -> int:
     return 0
 
 
+def _warn_skipped_remote(target: Target, names: list[str]) -> None:
+    if names:
+        print(f"warning: {target.label} config only supports stdio. "
+              f"Skipped remote servers: {', '.join(names)}", file=sys.stderr)
+
+
 def cmd_sync(args: argparse.Namespace, home: Path, config: Path) -> int:
     servers = load_master(config)
     failures = 0
     for target in _selected_targets(args.target):
         path = target_path(target, home)
         plan = plan_sync(target, path, servers, prune=args.prune)
-        print(f"{target.name:<12} {path}")
-        print(f"{'':<12} {plan.summary()}")
+        _warn_skipped_remote(target, plan.skipped_remote)
+        print(f"{target.name:<{TARGET_WIDTH}} {path}")
+        print(f"{'':<{TARGET_WIDTH}} {plan.summary()}")
         if plan.error:
             failures += 1
             continue
         if args.dry_run:
             if plan.changed:
-                print(f"{'':<12} (dry-run: nothing written)")
+                print(f"{'':<{TARGET_WIDTH}} (dry-run: nothing written)")
             continue
         backup = apply_plan(plan)
         if backup:
-            print(f"{'':<12} backup: {backup}")
+            print(f"{'':<{TARGET_WIDTH}} backup: {backup}")
     return 1 if failures else 0
 
 
@@ -152,18 +163,19 @@ def cmd_doctor(args: argparse.Namespace, home: Path, config: Path) -> int:
         for target in _selected_targets(args.target)
     ]
     print(f"master: {config} ({len(servers)} server(s))")
-    print(f"{'target':<12} {'exists':<6} {'status':<8} detail")
-    print(f"{'-' * 12} {'-' * 6} {'-' * 8} {'-' * 40}")
+    print(f"{'target':<{TARGET_WIDTH}} {'exists':<6} {'status':<8} detail")
+    print(f"{'-' * TARGET_WIDTH} {'-' * 6} {'-' * 8} {'-' * 40}")
     problems = 0
     for row in rows:
+        _warn_skipped_remote(row.target, row.skipped_remote)
         if row.status != "ok":
             problems += 1
         print(
-            f"{row.target.name:<12} "
+            f"{row.target.name:<{TARGET_WIDTH}} "
             f"{'yes' if row.exists else 'no':<6} "
             f"{row.status:<8} {row.detail}"
         )
-        print(f"{'':<12} {row.path}")
+        print(f"{'':<{TARGET_WIDTH}} {row.path}")
     if problems:
         print(f"\n{problems} target(s) need attention. "
               f"Run `{APP_NAME} sync` to fix drift/missing files.")
@@ -189,9 +201,13 @@ def cmd_import(args: argparse.Namespace, home: Path, config: Path) -> int:
     if config.exists():
         servers = load_master(config)
     added, updated, skipped, failed = [], [], [], []
+    skipped_remote = []
     for name, raw in existing.items():
         try:
             entry = from_target_entry(target, raw)
+        except UnsupportedRemote:
+            skipped_remote.append(name)
+            continue
         except ConfigError as exc:
             failed.append(f"{name} ({exc})")
             continue
@@ -203,6 +219,10 @@ def cmd_import(args: argparse.Namespace, home: Path, config: Path) -> int:
             updated.append(name)
         else:
             skipped.append(name)
+    _warn_skipped_remote(target, skipped_remote)
+    if len(skipped_remote) == len(existing):
+        print(f"No supported servers to import from {path}. Master unchanged.")
+        return 0
     if added or updated:
         _write_master(config, servers)
     print(f"imported from {target.name} ({path}) into {config}")
@@ -223,8 +243,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog=APP_NAME,
         description=(
             "Keep MCP server configs in sync across AI coding tools "
-            "(Claude Code, Codex, Antigravity/Gemini, Gemini CLI, "
-            "Cursor, VS Code) from one master file."
+            f"({', '.join(t.label for t in TARGETS.values())}) "
+            "from one master file."
         ),
     )
     parser.add_argument("--version", action="version",

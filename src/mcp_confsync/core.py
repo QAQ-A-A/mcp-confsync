@@ -23,6 +23,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import jsonc
+
 try:
     import tomllib
 except ModuleNotFoundError:  # Python < 3.11
@@ -54,14 +56,19 @@ class ConfigError(Exception):
     """Raised for invalid master config or unparseable target files."""
 
 
+class UnsupportedRemote(ConfigError):
+    """The target's config file only supports stdio servers."""
+
+
 @dataclass(frozen=True)
 class Target:
     name: str
     label: str
     fmt: str  # "json" or "toml"
     key: str  # top-level key holding the servers (JSON) / table name (TOML)
-    remote_style: str  # how a remote (url) server is expressed
-    rel_parts: tuple[str, ...]  # path relative to home (except vscode)
+    remote_style: str | None  # None for stdio-only config files
+    rel_parts: tuple[str, ...]  # relative to home or the OS config directory
+    use_config_dir: bool = False
 
     @property
     def env_var(self) -> str:
@@ -93,7 +100,19 @@ TARGETS: dict[str, Target] = {
         ),
         Target(
             "vscode", "VS Code", "json", "servers",
-            "type_http", (),  # platform-dependent, see target_path()
+            "type_http", ("Code", "User", "mcp.json"), use_config_dir=True,
+        ),
+        Target(
+            "claude-desktop", "Claude Desktop", "json", "mcpServers",
+            None, ("Claude", "claude_desktop_config.json"), use_config_dir=True,
+        ),
+        Target(
+            "windsurf", "Windsurf", "json", "mcpServers",
+            "serverUrl", (".codeium", "windsurf", "mcp_config.json"),
+        ),
+        Target(
+            "zed", "Zed", "json", "context_servers",
+            "url", ("zed", "settings.json"), use_config_dir=True,
         ),
     ]
 }
@@ -117,30 +136,31 @@ def master_path(home: Path, override: str | Path | None = None) -> Path:
     return home / ".config" / APP_NAME / "servers.json"
 
 
-def _vscode_path(home: Path) -> Path:
-    # When home is overridden (tests, sandboxes) always use the Linux
-    # layout under that home so behaviour is predictable.
-    if os.environ.get(ENV_HOME) or home != Path.home():
-        return home / ".config" / "Code" / "User" / "mcp.json"
-    if sys.platform == "darwin":
-        return (
-            home / "Library" / "Application Support" / "Code"
-            / "User" / "mcp.json"
-        )
-    if sys.platform.startswith("win"):
-        appdata = os.environ.get("APPDATA")
-        base = Path(appdata) if appdata else home / "AppData" / "Roaming"
-        return base / "Code" / "User" / "mcp.json"
-    return home / ".config" / "Code" / "User" / "mcp.json"
-
-
 def target_path(target: Target, home: Path) -> Path:
     env = os.environ.get(target.env_var)
     if env:
         return Path(env).expanduser()
-    if target.name == "vscode":
-        return _vscode_path(home)
-    return home.joinpath(*target.rel_parts)
+    if not target.use_config_dir:
+        return home.joinpath(*target.rel_parts)
+
+    # Overridden homes always use the Linux layout, ignoring host directories.
+    base = home / ".config"
+    parts = target.rel_parts
+    if os.environ.get(ENV_HOME) or home != Path.home():
+        return base.joinpath(*parts)
+    if sys.platform.startswith("win"):
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else home / "AppData" / "Roaming"
+        if target.name == "zed":
+            parts = ("Zed", "settings.json")
+    elif sys.platform == "darwin":
+        if target.name != "zed":
+            base = home / "Library" / "Application Support"
+    elif target.name == "zed":
+        xdg = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+        if xdg.is_absolute():
+            base = xdg
+    return base.joinpath(*parts)
 
 
 # ---------------------------------------------------------------- master
@@ -231,6 +251,8 @@ def to_target_entry(target: Target, entry: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if "url" in entry:
         style = target.remote_style
+        if style is None:
+            raise UnsupportedRemote(f"{target.label} config only supports stdio")
         if style == "type_http":
             out["type"] = "http"
             out["url"] = entry["url"]
@@ -266,6 +288,8 @@ def from_target_entry(target: Target, entry: Any) -> dict[str, Any]:
             url = entry[key]
             break
     if url is not None and "command" not in entry:
+        if target.remote_style is None:
+            raise UnsupportedRemote(f"{target.label} config only supports stdio")
         out["url"] = url
         headers = entry.get("headers") or entry.get("http_headers")
         if isinstance(headers, dict) and headers:
@@ -315,6 +339,22 @@ def merge_entry(
 
 # ------------------------------------------------------------ target IO
 
+def _parse_json_target(target: Target, text: str) -> tuple[dict[str, Any], str]:
+    """Return the document and the JSON used to locate fields in the source."""
+    if not text.strip():
+        return {}, ""
+    source = jsonc.mask_jsonc(text) if target.name == "zed" else text
+    try:
+        doc = json.loads(source)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"invalid JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise ConfigError("top level is not a JSON object")
+    if not isinstance(doc.get(target.key, {}), dict):
+        raise ConfigError(f"{target.key!r} is not an object")
+    return doc, source
+
+
 def read_target(
     target: Target, path: Path
 ) -> tuple[bool, dict[str, Any], str | None]:
@@ -323,18 +363,11 @@ def read_target(
         return False, {}, None
     text = path.read_text(encoding="utf-8")
     if target.fmt == "json":
-        if not text.strip():
-            return True, {}, None
         try:
-            doc = json.loads(text)
-        except json.JSONDecodeError as exc:
-            return True, {}, f"invalid JSON: {exc}"
-        if not isinstance(doc, dict):
-            return True, {}, "top level is not a JSON object"
-        servers = doc.get(target.key, {})
-        if not isinstance(servers, dict):
-            return True, {}, f"{target.key!r} is not an object"
-        return True, servers, None
+            doc, _ = _parse_json_target(target, text)
+        except ConfigError as exc:
+            return True, {}, str(exc)
+        return True, doc.get(target.key, {}), None
     # TOML
     if tomllib is None:
         return True, {}, "reading TOML needs Python 3.11+ (tomllib)"
@@ -369,6 +402,7 @@ class Plan:
     updated: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
     kept_extra: list[str] = field(default_factory=list)
+    skipped_remote: list[str] = field(default_factory=list)
     new_text: str | None = None  # None means "no write needed"
 
     @property
@@ -402,10 +436,14 @@ def _plan_json(
     servers: dict[str, dict[str, Any]],
     prune: bool,
 ) -> Plan:
-    exists, existing, error = read_target(target, path)
-    plan = Plan(target, path, exists, error)
-    if error:
+    plan = Plan(target, path, path.exists())
+    text = path.read_text(encoding="utf-8") if plan.exists else ""
+    try:
+        doc, source = _parse_json_target(target, text)
+    except ConfigError as exc:
+        plan.error = str(exc)
         return plan
+    existing = doc.get(target.key, {})
     merged: dict[str, Any] = {}
     for name, raw in existing.items():
         if name in servers:
@@ -416,7 +454,14 @@ def _plan_json(
             merged[name] = raw
             plan.kept_extra.append(name)
     for name, entry in servers.items():
-        converted = to_target_entry(target, entry)
+        try:
+            converted = to_target_entry(target, entry)
+        except UnsupportedRemote:
+            plan.skipped_remote.append(name)
+            # A same-name local entry is still in the master, even under --prune.
+            if name in existing:
+                merged[name] = existing[name]
+            continue
         if name not in existing:
             plan.added.append(name)
             merged[name] = converted
@@ -425,13 +470,15 @@ def _plan_json(
         else:
             plan.updated.append(name)
             merged[name] = merge_entry(converted, existing[name])
-    if exists and not (plan.added or plan.updated or plan.removed):
+    if (plan.exists or plan.skipped_remote) and not (
+        plan.added or plan.updated or plan.removed
+    ):
         return plan  # unchanged: do not rewrite / reformat
-    doc: dict[str, Any] = {}
-    if exists and path.read_text(encoding="utf-8").strip():
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    doc[target.key] = merged
-    plan.new_text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+    if target.name == "zed" and source:
+        plan.new_text = jsonc.replace_object(text, source, target.key, merged)
+    else:
+        doc[target.key] = merged
+        plan.new_text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
     return plan
 
 
@@ -613,22 +660,28 @@ class DoctorRow:
     exists: bool
     status: str  # ok | drift | missing | error
     detail: str
+    skipped_remote: list[str] = field(default_factory=list)
 
 
 def doctor_target(
     target: Target, path: Path, servers: dict[str, dict[str, Any]]
 ) -> DoctorRow:
     exists, existing, error = read_target(target, path)
-    if not exists:
-        return DoctorRow(target, path, False, "missing", "file does not exist")
     if error:
         return DoctorRow(target, path, True, "error", error)
-    missing, differing = [], []
+    missing, differing, skipped = [], [], []
     for name, entry in servers.items():
+        try:
+            converted = to_target_entry(target, entry)
+        except UnsupportedRemote:
+            skipped.append(name)
+            continue
         if name not in existing:
             missing.append(name)
-        elif not entries_match(to_target_entry(target, entry), existing[name]):
+        elif not entries_match(converted, existing[name]):
             differing.append(name)
+    if not exists and (missing or not skipped):
+        return DoctorRow(target, path, False, "missing", "file does not exist", skipped)
     extra = [n for n in existing if n not in servers]
     if missing or differing:
         parts = []
@@ -638,8 +691,8 @@ def doctor_target(
             parts.append("differs: " + ", ".join(differing))
         if extra:
             parts.append(f"extra kept: {', '.join(extra)}")
-        return DoctorRow(target, path, True, "drift", "; ".join(parts))
-    detail = f"{len(servers)} server(s) in sync"
+        return DoctorRow(target, path, True, "drift", "; ".join(parts), skipped)
+    detail = f"{len(servers) - len(skipped)} server(s) in sync"
     if extra:
         detail += f"; extra kept: {', '.join(extra)}"
-    return DoctorRow(target, path, True, "ok", detail)
+    return DoctorRow(target, path, exists, "ok", detail, skipped)

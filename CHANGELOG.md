@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-16
+
+### Added
+
+- Claude Desktop (`claude-desktop`), Windsurf (`windsurf`) and Zed
+  (`zed`) targets for sync, dry-run, pruning, doctor and import.
+  Claude Desktop skips remote entries with a warning. Windsurf writes
+  `serverUrl` and Zed writes `url` for remote servers.
+- Support for comments and trailing commas in Zed settings. Sync preserves
+  text outside the top-level `context_servers` object.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

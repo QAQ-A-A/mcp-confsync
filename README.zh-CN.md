@@ -2,18 +2,8 @@
 
 **一份主配置，同步到你用的每一个 AI 编程工具。**
 
-同时用多个 AI 编程工具时，同一批 MCP server 要在好几个地方各配一遍，
-而且每个工具的配置文件路径和格式都不一样：
-
-- Claude Code：`~/.claude.json` 的 `mcpServers`，远程 server 写
-  `{"type": "http", "url": ...}`
-- Codex：`~/.codex/config.toml` 的 `[mcp_servers.<名字>]` 段
-- Antigravity/Gemini：`~/.gemini/config/mcp_config.json` 的
-  `mcpServers`，远程 server 写 `serverUrl`
-- Gemini CLI：`~/.gemini/settings.json` 的 `mcpServers`，远程 server
-  写 `httpUrl`
-- Cursor：`~/.cursor/mcp.json` 的 `mcpServers`
-- VS Code：用户目录 `mcp.json` 的 `servers`（注意不是 `mcpServers`）
+同时使用多个 AI 编程工具时，同一批 MCP server 要在好几个地方各配一遍，
+而且每个工具的配置文件路径和格式都不一样。
 
 mcp-confsync 只维护一份主配置
 （`~/.config/mcp-confsync/servers.json`），一条命令同步到所有工具。
@@ -48,6 +38,60 @@ mcp-confsync sync             # 同步到所有工具
 mcp-confsync doctor           # 检查各工具是否与主配置一致
 mcp-confsync list             # 列出主配置里的 server
 ```
+
+## 支持的工具
+
+| 目标名称 | 工具 | 配置文件 | server 所在的键或表 |
+|----------|------|----------|--------------------|
+| `claude-code` | Claude Code | `~/.claude.json` | `mcpServers` |
+| `codex` | Codex | `~/.codex/config.toml` | `[mcp_servers.*]` |
+| `antigravity` | Antigravity / Gemini | `~/.gemini/config/mcp_config.json` | `mcpServers` |
+| `gemini-cli` | Gemini CLI | `~/.gemini/settings.json` | `mcpServers` |
+| `cursor` | Cursor | `~/.cursor/mcp.json` | `mcpServers` |
+| `vscode` | VS Code | 用户级 `mcp.json`（路径随系统而异） | `servers` |
+| `claude-desktop` | Claude Desktop | `claude_desktop_config.json`（见下表） | `mcpServers` |
+| `windsurf` | Windsurf | `~/.codeium/windsurf/mcp_config.json` | `mcpServers` |
+| `zed` | Zed | 用户级 `settings.json`（见下表） | `context_servers` |
+
+远程地址会自动转换为各工具使用的字段，如 Claude Code 的 `type: "http"`
+和 `url`、Antigravity 的 `serverUrl`、Gemini CLI 的 `httpUrl`。
+Codex 的请求头使用 `http_headers`。
+
+### Claude Desktop、Windsurf 和 Zed
+
+这三个工具的本地 stdio 条目都直接使用 `command`，可选 `args` 和 `env`。
+同步、检查和导入时均使用上表中的目标名称。
+
+```bash
+mcp-confsync sync --dry-run --target claude-desktop --target windsurf --target zed
+mcp-confsync doctor --target zed
+mcp-confsync import --from windsurf
+```
+
+| 工具 | macOS | Windows | Linux |
+|------|-------|---------|-------|
+| [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers) | `~/Library/Application Support/Claude/claude_desktop_config.json` | `%APPDATA%\Claude\claude_desktop_config.json` | `~/.config/Claude/claude_desktop_config.json` |
+| [Windsurf](https://developers.part3.io/docs/mcp/setup/windsurf/) | `~/.codeium/windsurf/mcp_config.json` | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | `~/.codeium/windsurf/mcp_config.json` |
+| [Zed](https://github.com/zed-industries/zed/blob/main/crates/paths/src/paths.rs) | `~/.config/zed/settings.json` | `%APPDATA%\Zed\settings.json` | `$XDG_CONFIG_HOME/zed/settings.json` （默认为 `~/.config/zed/settings.json`） |
+
+- **Claude Desktop** 的本地文件只配置 stdio。远程 server 请通过
+  [Claude 连接器](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
+  添加。同步、预览、检查和导入时会警告并跳过远程条目。即使用了
+  `--prune`，也会保留同名的本地条目。如果主配置只有远程 server，
+  同步时不会新建文件，`doctor` 也不会因此报错。
+- **Windsurf** 的远程条目使用 `serverUrl` 和可选的 `headers`。
+  默认使用经典版 Windsurf 编辑器的路径，请先确认当前版本打开的文件。
+  [Devin Local](https://docs.devin.ai/cli/extensibility/mcp/configuration)
+  的文档使用不同的路径，远程地址字段为 `url`。
+- **[Zed](https://zed.dev/docs/ai/mcp)** 的远程条目使用 `url` 和可选的
+  `headers`。支持带注释和尾随逗号的配置文件。同步会保留顶层
+  `context_servers` 对象以外的文本。更新时会重写整个对象，内部注释
+  会丢失，可从备份中找回。
+
+可用环境变量 `MCP_CONFSYNC_CLAUDE_DESKTOP_PATH`、
+`MCP_CONFSYNC_WINDSURF_PATH` 或 `MCP_CONFSYNC_ZED_PATH` 指定文件路径。
+用 `--home` 或 `MCP_CONFSYNC_HOME` 切换到其他主目录时，未单独指定路径的
+工具使用该目录下的 Linux 默认路径。
 
 ## 编辑主配置
 
@@ -105,7 +149,6 @@ server 段则原样保留，包括注释。
 
 ## 路线图
 
-- 更多目标工具（Claude Desktop、Windsurf、Zed 等）
 - 按工具同步不同的 server 子集
 - 项目级配置（`.mcp.json` 等）
 

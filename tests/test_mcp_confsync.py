@@ -9,6 +9,7 @@ import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(
     0, str(Path(__file__).resolve().parent.parent / "src")
@@ -292,6 +293,23 @@ class TestSyncFormats(ConfsyncTestCase):
         self.assertEqual(remote["type"], "http")
         self.assertEqual(remote["url"], "https://example.com/mcp")
 
+    def test_claude_desktop_stdio_only(self):
+        self.assertEqual(self.read_json("claude-desktop"), {
+            "mcpServers": {"filesystem": MASTER["servers"]["filesystem"]},
+        })
+
+    def test_windsurf_uses_server_url(self):
+        self.assertEqual(self.read_json("windsurf"), {"mcpServers": {
+            "filesystem": MASTER["servers"]["filesystem"],
+            "remote-docs": {"serverUrl": "https://example.com/mcp",
+                            "headers": {"Authorization": "Bearer abc"}},
+        }})
+
+    def test_zed_uses_flat_context_servers(self):
+        self.assertEqual(self.read_json("zed"), {
+            "context_servers": MASTER["servers"],
+        })
+
     def test_codex_toml(self):
         text = self.path_of("codex").read_text("utf-8")
         doc = tomllib.loads(text)
@@ -400,6 +418,203 @@ class TestSyncBehaviour(ConfsyncTestCase):
         code, _, _ = self.run_cli("sync", "--target", "cursor")
         self.assertEqual(code, 0)
         self.assertTrue(custom.exists())
+
+
+class TestDesktopTargets(ConfsyncTestCase):
+    def write_target(self, name, text):
+        path = self.path_of(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_native_paths(self):
+        del os.environ["MCP_CONFSYNC_HOME"]
+        roaming = self.home / "roaming"
+        os.environ["APPDATA"] = str(roaming)
+        os.environ.pop("XDG_CONFIG_HOME", None)
+        config = self.home / ".config"
+        for platform, desktop, zed in (
+            ("darwin", self.home / "Library/Application Support", config / "zed"),
+            ("win32", roaming, roaming / "Zed"),
+            ("linux", config, config / "zed"),
+        ):
+            with self.subTest(platform=platform), patch.object(
+                Path, "home", return_value=self.home
+            ), patch.object(sys, "platform", platform):
+                self.assertEqual(self.path_of("claude-desktop"),
+                                 desktop / "Claude/claude_desktop_config.json")
+                self.assertEqual(self.path_of("windsurf"),
+                                 self.home / ".codeium/windsurf/mcp_config.json")
+                self.assertEqual(self.path_of("zed"), zed / "settings.json")
+                os.environ["XDG_CONFIG_HOME"] = str(self.home / "xdg")
+                expected = self.home / "xdg/zed" if platform == "linux" else zed
+                self.assertEqual(self.path_of("zed"), expected / "settings.json")
+                del os.environ["XDG_CONFIG_HOME"]
+
+    def test_sandbox_paths_and_overrides(self):
+        os.environ["APPDATA"] = str(self.home / "roaming")
+        os.environ["XDG_CONFIG_HOME"] = str(self.home / "xdg")
+        with patch.object(sys, "platform", "win32"):
+            for name, relative in (
+                ("claude-desktop", ".config/Claude/claude_desktop_config.json"),
+                ("windsurf", ".codeium/windsurf/mcp_config.json"),
+                ("zed", ".config/zed/settings.json"),
+            ):
+                self.assertEqual(self.path_of(name), self.home / relative)
+                custom = self.home / (name + ".json")
+                env_name = name.upper().replace("-", "_")
+                os.environ[f"MCP_CONFSYNC_{env_name}_PATH"] = str(custom)
+                self.assertEqual(self.path_of(name), custom)
+
+    def test_merge_backup_dry_run_doctor_and_prune(self):
+        self.write_master()
+        for name, key in (("claude-desktop", "mcpServers"),
+                          ("windsurf", "mcpServers"), ("zed", "context_servers")):
+            with self.subTest(target=name):
+                own = {"command": "mine"}
+                settings = {"theme": "dark"}
+                original = json.dumps({"settings": settings, key: {
+                    "own": own, "filesystem": {"command": "old", "timeout": 20},
+                }})
+                path = self.write_target(name, original)
+                opts = ("--target", name)
+                code, out, _ = self.run_cli("doctor", *opts)
+                self.assertEqual(code, 1)
+                self.assertIn("differs: filesystem", out)
+                self.assertEqual(self.run_cli("sync", "--dry-run", *opts)[0], 0)
+                self.assertEqual(path.read_text("utf-8"), original)
+                self.assertFalse(list(path.parent.glob(path.name + ".bak-*")))
+                self.assertEqual(self.run_cli("sync", *opts)[0], 0)
+                backups = list(path.parent.glob(path.name + ".bak-*"))
+                self.assertEqual([b.read_text("utf-8") for b in backups], [original])
+                doc = self.read_json(name)
+                self.assertEqual(doc["settings"], settings)
+                self.assertEqual(doc[key]["own"], own)
+                self.assertEqual(doc[key]["filesystem"],
+                                 {**MASTER["servers"]["filesystem"], "timeout": 20})
+                self.assertEqual(self.run_cli("doctor", *opts)[0], 0)
+                self.assertEqual(self.run_cli("sync", "--prune", *opts)[0], 0)
+                self.assertNotIn("own", self.read_json(name)[key])
+
+    def test_desktop_remote_only_warns_without_creating_file_or_drift(self):
+        self.write_master({"servers": {"docs": MASTER["servers"]["remote-docs"]}})
+        for argv in (("sync", "--dry-run"), ("sync",), ("doctor",)):
+            code, out, err = self.run_cli(*argv, "--target", "claude-desktop")
+            self.assertEqual(code, 0, out)
+            self.assertIn("warning", err)
+            self.assertIn("stdio", err)
+            self.assertIn("docs", err)
+            self.assertNotIn("Bearer abc", out + err)
+            self.assertFalse(self.path_of("claude-desktop").exists())
+
+    def test_desktop_skip_preserves_same_name_even_when_pruning(self):
+        self.write_master()
+        local = {"command": "my-proxy", "args": ["docs"]}
+        self.write_target("claude-desktop", json.dumps({"mcpServers": {
+            "remote-docs": local, "other": {"command": "old"},
+        }}))
+        opts = ("--target", "claude-desktop")
+        code, _, err = self.run_cli("sync", "--prune", *opts)
+        self.assertEqual(code, 0)
+        self.assertIn("remote-docs", err)
+        self.assertEqual(self.read_json("claude-desktop")["mcpServers"], {
+            "filesystem": MASTER["servers"]["filesystem"], "remote-docs": local,
+        })
+        self.assertEqual(self.run_cli("doctor", *opts)[0], 0)
+
+    def test_zed_comments_trailing_commas_and_nested_settings(self):
+        self.write_master()
+        before = ('// Zed settings\n{\n  "agent": {"context_servers": {},},\n'
+                  '  "theme": "https://example.com/*literal*/,}", /* keep */\n')
+        after = ', // keep too\n  "features": [1, 2,],\n}\n'
+        path = self.write_target("zed", before + '  "context_servers": {}' + after)
+        self.assertEqual(self.run_cli("sync", "--target", "zed")[0], 0)
+        text = path.read_text("utf-8")
+        self.assertTrue(text.startswith(before))
+        self.assertTrue(text.endswith(after))
+        self.assertEqual(self.run_cli("doctor", "--target", "zed")[0], 0)
+        self.assertEqual(self.run_cli("sync", "--target", "zed")[0], 0)
+        self.assertEqual(path.read_text("utf-8"), text)
+        self.assertEqual(len(list(path.parent.glob("settings.json.bak-*"))), 1)
+
+    def test_zed_insert_into_commented_settings(self):
+        self.write_master()
+        for body in ("", '"theme": "dark",'):
+            path = self.write_target("zed", '// settings\n{\n' + body + '\n}\n')
+            self.assertEqual(self.run_cli("sync", "--target", "zed")[0], 0)
+            self.assertIn("// settings", path.read_text("utf-8"))
+            self.assertIn(body, path.read_text("utf-8"))
+            self.assertEqual(self.run_cli("doctor", "--target", "zed")[0], 0)
+
+    def test_zed_invalid_settings_are_not_rewritten(self):
+        self.write_master()
+        for text in ('{,}', '{"context_servers": []}', '{/* unterminated }',
+                     '{"theme": "dark",,}', '{"other": [,]}'):
+            with self.subTest(text=text):
+                path = self.write_target("zed", text)
+                self.assertEqual(self.run_cli("sync", "--target", "zed")[0], 1)
+                self.assertEqual(path.read_text("utf-8"), text)
+                self.assertFalse(list(path.parent.glob("settings.json.bak-*")))
+
+    def test_import_claude_desktop(self):
+        self.write_target("claude-desktop", json.dumps({
+            "mcpServers": MASTER["servers"],
+        }))
+        code, out, err = self.run_cli("import", "--from", "claude-desktop")
+        self.assertEqual(code, 0, out)
+        self.assertIn("remote-docs", err)
+        self.assertNotIn("Bearer abc", out + err)
+        self.assertEqual(json.loads(self.config.read_text("utf-8")), {
+            "servers": {"filesystem": MASTER["servers"]["filesystem"]},
+        })
+
+    def test_import_desktop_only_remotes_leaves_master_absent(self):
+        self.write_target("claude-desktop", json.dumps({
+            "mcpServers": {"web": MASTER["servers"]["remote-docs"]},
+        }))
+        code, out, err = self.run_cli("import", "--from", "claude-desktop")
+        self.assertEqual(code, 0)
+        self.assertIn("web", err)
+        self.assertIn("Master unchanged", out)
+        self.assertFalse(self.config.exists())
+
+    def test_switch_transport_clears_stale_fields(self):
+        self.write_master({"servers": {
+            "web": {"url": "https://example.com/mcp"},
+            "local": {"command": "new"},
+        }})
+        for name, key, url_key in (
+            ("windsurf", "mcpServers", "serverUrl"),
+            ("zed", "context_servers", "url"),
+        ):
+            with self.subTest(target=name):
+                self.write_target(name, json.dumps({key: {
+                    "web": MASTER["servers"]["filesystem"],
+                    "local": {url_key: "https://old.example.com",
+                              "headers": {"X-Test": "old"}, "timeout": 10},
+                }}))
+                self.assertEqual(self.run_cli("sync", "--target", name)[0], 0)
+                self.assertEqual(self.read_json(name)[key], {
+                    "web": {url_key: "https://example.com/mcp"},
+                    "local": {"command": "new", "timeout": 10},
+                })
+
+    def test_import_windsurf(self):
+        self.write_target("windsurf", json.dumps({"mcpServers": {
+            "filesystem": MASTER["servers"]["filesystem"],
+            "remote-docs": {"serverUrl": "https://example.com/mcp",
+                            "headers": {"Authorization": "Bearer abc"}},
+        }}))
+        code, out, _ = self.run_cli("import", "--from", "windsurf")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(self.config.read_text("utf-8")), MASTER)
+
+    def test_import_zed(self):
+        self.write_target("zed", '// settings\n{"context_servers": '
+                          + json.dumps(MASTER["servers"]) + ',}')
+        code, out, _ = self.run_cli("import", "--from", "zed")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(self.config.read_text("utf-8")), MASTER)
 
 
 class TestCodexPreservation(ConfsyncTestCase):
