@@ -1,0 +1,24 @@
+{
+  "servers": {
+    "example-remote": {
+      "headers": {
+        "Authorization": "Bearer REPLACE_ME"
+      },
+      "url": "https://example.com/mcp"
+    },
+    "filesystem": {
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "/path/to/allow"
+      ],
+      "command": "npx"
+    },
+    "markitdown": {
+      "args": [
+        "markitdown-mcp"
+      ],
+      "command": "uvx"
+    }
+  }
+}

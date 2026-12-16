@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-confsync"
+version = "0.1.0"
+description = "Keep MCP server configs in sync across AI coding tools (Claude Code, Codex, Antigravity/Gemini, Gemini CLI, Cursor, VS Code) from one master file"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["mcp", "model-context-protocol", "claude-code", "codex", "cursor", "vscode", "gemini", "antigravity", "config", "sync"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: Utilities",
+]
+dependencies = []
+
+[project.scripts]
+mcp-confsync = "mcp_confsync.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
