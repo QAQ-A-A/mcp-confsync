@@ -1,5 +1,7 @@
 # mcp-confsync
 
+
+![mcp-confsync demo](assets/demo.png)
 > **中文简介**：mcp-confsync 支持九种 AI 工具。只需维护一份 MCP server 主配置，就能一条命令同步到各工具，写入前自动备份。完整中文说明见 [README.zh-CN.md](README.zh-CN.md)。
 
 **One master MCP config. Synced to every AI coding tool you use.**

@@ -1,5 +1,7 @@
 # mcp-confsync
 
+
+![mcp-confsync demo](assets/demo.png)
 **一份主配置，同步到你用的每一个 AI 编程工具。**
 
 同时使用多个 AI 编程工具时，同一批 MCP server 要在好几个地方各配一遍，
