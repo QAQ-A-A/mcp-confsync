@@ -109,6 +109,146 @@ class TestInitAndList(ConfsyncTestCase):
         self.assertIn("init", err)
 
 
+class TestAddAndRemove(ConfsyncTestCase):
+    def read_servers(self):
+        return json.loads(self.config.read_text("utf-8"))["servers"]
+
+    def backups(self):
+        return list(self.config.parent.glob("servers.json.bak-*"))
+
+    def test_add_stdio_creates_master(self):
+        code, out, err = self.run_cli(
+            "add", "fs", "--command", "npx",
+            "--arg", "-y", "--arg", "server", "--arg=--verbose",
+            "--env", "TOKEN=secret-value==", "--env", "EMPTY=",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("secret-value", out + err)
+        self.assertEqual(self.read_servers(), {"fs": {
+            "command": "npx", "args": ["-y", "server", "--verbose"],
+            "env": {"TOKEN": "secret-value==", "EMPTY": ""},
+        }})
+        self.assertEqual(self.backups(), [])
+
+    def test_add_remote_preserves_existing_servers(self):
+        self.write_master()
+        code, out, err = self.run_cli(
+            "add", "web", "--url", "https://example.com/mcp",
+            "--header", "Authorization=Bearer secret-token==",
+            "--header", "X-Client=demo",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("secret-token", out + err)
+        self.assertEqual(self.read_servers(), {**MASTER["servers"], "web": {
+            "url": "https://example.com/mcp",
+            "headers": {"Authorization": "Bearer secret-token==",
+                        "X-Client": "demo"},
+        }})
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_add_refuses_duplicate(self):
+        self.write_master()
+        original = self.config.read_bytes()
+        code, out, err = self.run_cli(
+            "add", "filesystem", "--command", "other", "--env", "K=private"
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("--force", out + err)
+        self.assertNotIn("private", out + err)
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertEqual(self.backups(), [])
+
+    def test_add_force_replaces_whole_entry_and_backs_up(self):
+        self.write_master()
+        original = self.config.read_bytes()
+        code, out, err = self.run_cli(
+            "add", "filesystem", "--url", "https://example.org", "--force"
+        )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("secret-value", out + err)
+        self.assertEqual(self.read_servers(), {
+            "filesystem": {"url": "https://example.org"},
+            "remote-docs": MASTER["servers"]["remote-docs"],
+        })
+        self.assertEqual([p.read_bytes() for p in self.backups()], [original])
+
+    def test_remove(self):
+        self.write_master()
+        code, out, err = self.run_cli("remove", "remote-docs")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Bearer abc", out + err)
+        self.assertEqual(self.read_servers(), {
+            "filesystem": MASTER["servers"]["filesystem"],
+        })
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_remove_missing_leaves_master_untouched(self):
+        self.write_master()
+        original = self.config.read_bytes()
+        code, out, err = self.run_cli("remove", "unknown")
+        self.assertEqual(code, 1)
+        self.assertIn("not found", out + err)
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertEqual(self.backups(), [])
+
+    def test_invalid_add_does_not_write_or_echo_values(self):
+        for options in (
+            [],
+            ["--command", "cmd", "--url", "https://example.org"],
+            ["--command", "cmd", "--header", "H=private"],
+            ["--url", "https://example.org", "--env", "K=private"],
+            ["--url", "https://example.org", "--arg", "arg"],
+            ["--command", "cmd", "--env", "private"],
+            ["--url", "https://example.org", "--header", "=private"],
+        ):
+            with self.subTest(options=options):
+                code, out, err = self.run_cli("add", "bad", *options)
+                self.assertEqual(code, 2)
+                self.assertNotIn("private", out + err)
+                self.assertFalse(self.config.exists())
+
+    def test_unquoted_header_does_not_leak_in_parser_error(self):
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            with self.assertRaises(SystemExit) as exc:
+                main(["add", "web", "--url", "https://example.org",
+                      "--header", "Authorization=Bearer", "private"])
+        self.assertEqual(exc.exception.code, 2)
+        self.assertNotIn("private", output.getvalue())
+        self.assertFalse(self.config.exists())
+
+    def test_edits_refuse_invalid_master(self):
+        self.write_master({"servers": {"bad": {"env": {"K": "private"}}}})
+        original = self.config.read_bytes()
+        for argv in (["add", "bad", "--command", "cmd", "--force"],
+                     ["remove", "bad"]):
+            with self.subTest(argv=argv):
+                code, out, err = self.run_cli(*argv)
+                self.assertEqual(code, 2)
+                self.assertIn("exactly one of", err)
+                self.assertNotIn("private", out + err)
+                self.assertEqual(self.config.read_bytes(), original)
+                self.assertEqual(self.backups(), [])
+
+    def test_edits_respect_path_overrides(self):
+        other = self.home / "other"
+        for option, path, config in (
+            ("--home", other, other / ".config/mcp-confsync/servers.json"),
+            ("--config", other / "custom.json", other / "custom.json"),
+        ):
+            with self.subTest(option=option):
+                code, _, err = self.run_cli(
+                    option, str(path), "add", "test", "--command", "cmd"
+                )
+                self.assertEqual(code, 0, err)
+                self.assertTrue(config.exists())
+                code, _, err = self.run_cli(option, str(path), "remove", "test")
+                self.assertEqual(code, 0, err)
+                data = json.loads(config.read_text("utf-8"))
+                self.assertEqual(data, {"servers": {}})
+                self.assertFalse(self.config.exists())
+
+
 class TestSyncFormats(ConfsyncTestCase):
     def setUp(self):
         super().setUp()

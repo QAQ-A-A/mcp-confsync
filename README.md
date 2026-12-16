@@ -107,6 +107,9 @@ Remote-server fields are translated per tool (`url` / `serverUrl` /
 
 ```
 mcp-confsync init [--force]                 create an example master config
+mcp-confsync add NAME --command CMD [--arg A]... [--env K=V]... [--force]
+mcp-confsync add NAME --url URL [--header K=V]... [--force]
+mcp-confsync remove NAME                    delete a server from the master
 mcp-confsync list                           list servers in the master config
 mcp-confsync sync [--dry-run] [--prune]
                   [--target NAME ...]       sync into tool configs
@@ -114,14 +117,37 @@ mcp-confsync doctor [--target NAME ...]     check targets against the master
 mcp-confsync import --from NAME [--force]   import servers from a tool config
 ```
 
-Global options: `--config PATH` (master config location),
-`--home DIR` (resolve tool configs under another home directory).
+Place global options before the command. Use `--config PATH` to select
+the master file or `--home DIR` to resolve the default master and tool
+config paths under another home directory.
 Environment overrides: `MCP_CONFSYNC_CONFIG`, `MCP_CONFSYNC_HOME`, and
 per-target `MCP_CONFSYNC_<TARGET>_PATH` (e.g.
 `MCP_CONFSYNC_CODEX_PATH`).
 
 `doctor` exits non-zero when a target is missing, unparseable, or out
 of sync, so it can run in scripts or shell startup checks.
+
+### Edit the master config
+
+`add` creates the master file if needed. Choose either a stdio command
+or a remote URL. Repeat `--arg`, `--env`, or `--header` for multiple
+values. Use `--arg=-y` or `--arg=--verbose` for flags, and quote
+assignments that contain spaces.
+
+```bash
+mcp-confsync add files --command npx --arg=-y \
+  --arg @modelcontextprotocol/server-filesystem --arg /path/to/allow --env LANG=C
+mcp-confsync add docs --url https://example.com/mcp --header "X-Client=Docs CLI"
+mcp-confsync add docs --url https://example.org/mcp --force
+mcp-confsync remove docs
+```
+
+An existing name requires `--force`, which replaces the entire entry.
+`remove` fails if the name is missing. Both commands back up the
+existing master before writing and leave tool configs alone.
+Run `sync` to apply additions and updates. To preview deletions, run
+`sync --dry-run --prune` first. **`sync --prune` removes every server
+absent from the master** in the selected tools.
 
 ## Merge and backup policy
 
@@ -153,7 +179,8 @@ secrets in `env` and `headers`. **Do not commit
 `~/.config/mcp-confsync/servers.json` to git**, and treat the `.bak-*`
 backup files with the same care as the configs themselves. The tool
 makes no network requests and never prints `env`/`headers` values in
-its output.
+its output. Command-line values can appear in shell history or process
+listings. Edit the master file directly for sensitive values.
 
 ## Development
 
@@ -167,7 +194,6 @@ real tool configs.
 ## Roadmap
 
 - More targets (Claude Desktop, Windsurf, Zed, …) — requests welcome
-- `remove` / `add` commands for editing the master config
 - Per-target server subsets (sync only some servers to some tools)
 - Project-level configs (`.mcp.json`, `.cursor/mcp.json`, …)
 

@@ -5,7 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-16
+
+### Added
+
+- `add` creates a stdio or remote server in the master config. Use
+  `--force` to replace an existing entry.
+- `remove` deletes a named server from the master config and reports
+  an error if the name is missing. Both commands back up the existing
+  master before writing and leave tool configs untouched.
 
 ## [0.1.0] - 2026-12-16
 

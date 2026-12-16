@@ -23,6 +23,7 @@ from .core import (
     resolve_home,
     save_master,
     target_path,
+    validate_server,
 )
 
 
@@ -32,14 +33,18 @@ def _selected_targets(names: list[str] | None):
     return [TARGETS[name] for name in names]
 
 
+def _write_master(config: Path, servers: dict) -> None:
+    if config.exists():
+        print(f"backup: {backup_file(config)}")
+    save_master(config, servers)
+
+
 def cmd_init(args: argparse.Namespace, home: Path, config: Path) -> int:
     if config.exists() and not args.force:
         print(f"master config already exists: {config}")
         print("Use --force to overwrite it (a backup is made first).")
         return 1
-    if config.exists():
-        print(f"backup: {backup_file(config)}")
-    save_master(config, EXAMPLE_SERVERS)
+    _write_master(config, EXAMPLE_SERVERS)
     print(f"created {config}")
     print("Edit it to describe your MCP servers, then run:")
     print(f"  {APP_NAME} sync --dry-run   # preview")
@@ -48,6 +53,58 @@ def cmd_init(args: argparse.Namespace, home: Path, config: Path) -> int:
         "Note: env/headers may contain secrets. "
         "Do not commit this file to git."
     )
+    return 0
+
+
+def _parse_pairs(option: str, pairs: list[str]) -> dict[str, str]:
+    result = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or not key.strip():
+            # Never include a potentially secret value in the error.
+            raise ConfigError(f"{option} expects KEY=VALUE with a nonempty key")
+        result[key] = value
+    return result
+
+
+def cmd_add(args: argparse.Namespace, home: Path, config: Path) -> int:
+    entry = {}
+    if args.server_command is not None:
+        entry["command"] = args.server_command
+    if args.url is not None:
+        entry["url"] = args.url
+    if args.arg:
+        entry["args"] = args.arg
+    if args.env:
+        entry["env"] = _parse_pairs("--env", args.env)
+    if args.header:
+        entry["headers"] = _parse_pairs("--header", args.header)
+    validate_server(args.name, entry)
+    if args.url is not None and (args.arg or args.env):
+        raise ConfigError("--arg and --env require --command")
+    if args.server_command is not None and args.header:
+        raise ConfigError("--header requires --url")
+
+    servers = load_master(config) if config.exists() else {}
+    exists = args.name in servers
+    if exists and not args.force:
+        print(f"server {args.name!r} already exists in {config}. "
+              "Use --force to replace it.", file=sys.stderr)
+        return 1
+    servers[args.name] = entry
+    _write_master(config, servers)
+    print(f"{'updated' if exists else 'added'} {args.name} in {config}")
+    return 0
+
+
+def cmd_remove(args: argparse.Namespace, home: Path, config: Path) -> int:
+    servers = load_master(config)
+    if args.name not in servers:
+        print(f"server {args.name!r} not found in {config}", file=sys.stderr)
+        return 1
+    del servers[args.name]
+    _write_master(config, servers)
+    print(f"removed {args.name} from {config}")
     return 0
 
 
@@ -147,9 +204,7 @@ def cmd_import(args: argparse.Namespace, home: Path, config: Path) -> int:
         else:
             skipped.append(name)
     if added or updated:
-        if config.exists():
-            print(f"backup: {backup_file(config)}")
-        save_master(config, servers)
+        _write_master(config, servers)
     print(f"imported from {target.name} ({path}) into {config}")
     if added:
         print("  added:   " + ", ".join(added))
@@ -191,6 +246,27 @@ def build_parser() -> argparse.ArgumentParser:
                         help="overwrite an existing master config (backed up)")
     p_init.set_defaults(func=cmd_init)
 
+    p_add = sub.add_parser(
+        "add", help="add a stdio or remote server to the master config")
+    p_add.add_argument("name", help="server name")
+    p_add.add_argument("--command", dest="server_command", metavar="CMD",
+                       help="stdio command (choose either --command or --url)")
+    p_add.add_argument("--arg", action="append", metavar="A",
+                       help="stdio argument (repeatable, use --arg=-y for flags)")
+    p_add.add_argument("--env", action="append", metavar="K=V",
+                       help="stdio environment variable (repeatable)")
+    p_add.add_argument("--url", help="remote server URL")
+    p_add.add_argument("--header", action="append", metavar="K=V",
+                       help="remote HTTP header (repeatable)")
+    p_add.add_argument("--force", action="store_true",
+                       help="replace an existing server with the same name")
+    p_add.set_defaults(func=cmd_add)
+
+    p_remove = sub.add_parser(
+        "remove", help="remove a server from the master config")
+    p_remove.add_argument("name", help="server name")
+    p_remove.set_defaults(func=cmd_remove)
+
     p_list = sub.add_parser("list", help="list servers in the master config")
     p_list.set_defaults(func=cmd_list)
 
@@ -224,8 +300,29 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _normalize_server_args(argv: list[str]) -> list[str]:
+    # Accept "--arg -y" as "--arg=-y" for commands such as npx.
+    normalized = []
+    for token in argv:
+        if (normalized and normalized[-1] == "--arg"
+                and token.startswith("-") and not token.startswith("--")):
+            normalized[-1] = f"--arg={token}"
+        else:
+            normalized.append(token)
+    return normalized
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args, extra = parser.parse_known_args(
+        _normalize_server_args(sys.argv[1:] if argv is None else argv)
+    )
+    if extra:
+        if args.command in ("add", "remove"):
+            # Unquoted env/header values can spill into extra arguments.
+            parser.error(f"unexpected arguments to {args.command}. "
+                         "Quote values with spaces.")
+        parser.error("unrecognized arguments: " + " ".join(extra))
     home = resolve_home(args.home)
     config = master_path(home, args.config)
     try:
