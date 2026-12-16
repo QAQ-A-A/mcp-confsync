@@ -28,13 +28,14 @@ Requires Python 3.10+ (3.11+ recommended; reading Codex's TOML config
 uses the standard-library `tomllib`). No third-party dependencies.
 
 ```bash
-pipx install mcp-confsync   # or: pip install mcp-confsync
+pipx install git+https://github.com/QAQ-A-A/mcp-confsync
+# or: pip install git+https://github.com/QAQ-A-A/mcp-confsync
 ```
 
-From source:
+PyPI release coming soon. From source:
 
 ```bash
-git clone <this repo>
+git clone https://github.com/QAQ-A-A/mcp-confsync
 cd mcp-confsync
 pip install -e .
 ```

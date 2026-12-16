@@ -24,7 +24,8 @@ mcp-confsync 只维护一份主配置
 `tomllib`），无第三方依赖。
 
 ```bash
-pipx install mcp-confsync   # 或 pip install mcp-confsync
+pipx install git+https://github.com/QAQ-A-A/mcp-confsync
+# 或 pip install git+https://github.com/QAQ-A-A/mcp-confsync（PyPI 版即将发布）
 ```
 
 从源码安装：`git clone` 后在仓库目录执行 `pip install -e .`。
